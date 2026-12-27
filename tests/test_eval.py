@@ -51,10 +51,10 @@ class TestEvaluationMetrics:
         # NDCG@1: "paper1" is not relevant -> 0.0
         assert calculate_ndcg_at_k(retrieved, ground_truth, k=1) == 0.0
         
-        # NDCG@2: "paper2" relevant at pos 2 -> DCG = 1/log2(3) = 0.6309, IDCG = 1/log2(2) = 1.0 -> NDCG = 0.6309
+        # NDCG@2: "paper2" relevant at pos 2 -> DCG = 1/log2(3) = 0.6309. IDCG for 2 relevant items = 1/log2(2) + 1/log2(3) = 1.6309
         import math
         dcg2 = 1.0 / math.log2(3)
-        idcg2 = 1.0 / math.log2(2)
+        idcg2 = 1.0 / math.log2(2) + 1.0 / math.log2(3)
         assert calculate_ndcg_at_k(retrieved, ground_truth, k=2) == pytest.approx(dcg2 / idcg2)
 
         # NDCG edge cases

@@ -220,3 +220,57 @@ def score_faithfulness(review: str, source_texts: list[str]) -> float:
 
     # We normalise against the length to get a density score
     return min(1.0, (overlap_count / len(review_words)) * 1.5)
+
+
+# ── Production Evaluation & Reliability Metrics ──────────────────────
+
+
+def calculate_percentile(values: Sequence[float], pct: float) -> float:
+    """Compute linear-interpolated percentile (e.g., pct=50 for p50, pct=95 for p95)."""
+    if not values:
+        return 0.0
+    sorted_vals = sorted(float(v) for v in values)
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    frac = rank - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def calculate_citation_precision(cited_ids: Set[str], relevant_ids: Set[str]) -> float:
+    """Fraction of cited papers that are actually in the ground-truth relevant set."""
+    if not cited_ids:
+        return 1.0 if not relevant_ids else 0.0
+    return len(cited_ids & relevant_ids) / len(cited_ids)
+
+
+def calculate_citation_recall(cited_ids: Set[str], relevant_ids: Set[str]) -> float:
+    """Fraction of ground-truth relevant papers that were cited."""
+    if not relevant_ids:
+        return 1.0
+    return len(cited_ids & relevant_ids) / len(relevant_ids)
+
+
+def calculate_invalid_citation_rate(cited_ids: Set[str], valid_pool_ids: Set[str]) -> float:
+    """Fraction of cited IDs that do NOT exist in the valid retrieved paper pool."""
+    if not cited_ids:
+        return 0.0
+    invalid = [cid for cid in cited_ids if cid not in valid_pool_ids]
+    return len(invalid) / len(cited_ids)
+
+
+def calculate_abstention_accuracy(records: Sequence[dict]) -> float:
+    """Fraction of unanswerable/answerable prompts where the system correctly abstained or answered.
+
+    Each record: {"expected_answerable": bool, "abstained": bool}.
+    """
+    if not records:
+        return 1.0
+    correct = 0
+    for r in records:
+        expected_abstain = not bool(r.get("expected_answerable", True))
+        if bool(r.get("abstained", False)) == expected_abstain:
+            correct += 1
+    return correct / len(records)

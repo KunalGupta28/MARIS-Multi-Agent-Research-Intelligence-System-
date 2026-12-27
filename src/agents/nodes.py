@@ -31,7 +31,7 @@ from src.agents.state import (
     ExtractedFact,
     AgentStatus,
 )
-from src.agents.llm import get_llm
+from src.agents.llm import get_fallback_llm, get_llm, invoke_with_resilience
 from src.ingestion.arxiv_client import ArxivClient
 from src.storage.vector_store import VectorStore
 from src.storage.database import MARISDatabase
@@ -136,7 +136,14 @@ def planner_node(state: ResearchState) -> dict[str, Any]:
 
     with LatencyTracker("Planner") as timer:
         try:
-            response = chain.invoke({"query": state.research_query})
+            res = invoke_with_resilience(
+                chain,
+                {"query": state.research_query},
+                fallback_chain_factory=lambda: PLANNER_PROMPT | get_fallback_llm(),
+                max_attempts=2,
+                timeout_seconds=60.0,
+            )
+            response = res.response
             content = response.content.strip()
 
             # Parse JSON array from LLM response (robust extraction)
@@ -159,12 +166,19 @@ def planner_node(state: ResearchState) -> dict[str, Any]:
             return {
                 "sub_queries": sub_queries,
                 "research_plan": plan,
+                "total_tokens_used": state.total_tokens_used + res.total_tokens,
+                "total_cost_usd": round(state.total_cost_usd + res.cost_usd, 6),
+                "model_calls": state.model_calls + 1,
+                "node_timings": {**state.node_timings, "Planner": round(state.node_timings.get("Planner", 0.0) + timer.elapsed, 3)},
                 "agent_trace": [
                     trace,
                     AgentStatus(
                         node_name="Planner",
                         status="completed",
                         message=f"Created {len(sub_queries)} sub-queries ({timer.elapsed:.1f}s)",
+                        tokens_used=res.total_tokens,
+                        cost_usd=res.cost_usd,
+                        elapsed_sec=round(timer.elapsed, 3),
                     ),
                 ],
                 "current_step": "retriever",
@@ -215,12 +229,18 @@ def retriever_node(state: ResearchState) -> dict[str, Any]:
     all_chunks: list[RetrievedChunk] = []
     all_paper_ids: list[str] = []
 
-    for i, query in enumerate(state.sub_queries):
+    # Only run sub-queries that have NOT been executed yet (avoids retry duplicates)
+    already_done = set(state.executed_queries)
+    pending_queries = [q for q in state.sub_queries if q not in already_done] or state.sub_queries
+    executed_this_round: list[str] = []
+
+    for i, query in enumerate(pending_queries):
+        executed_this_round.append(query)
         traces.append(
             AgentStatus(
                 node_name="Retriever",
                 status="started",
-                message=f"[{i+1}/{len(state.sub_queries)}] Searching: '{query[:60]}...'",
+                message=f"[{i+1}/{len(pending_queries)}] Searching: '{query[:60]}...'",
             )
         )
 
@@ -256,13 +276,20 @@ def retriever_node(state: ResearchState) -> dict[str, Any]:
         except Exception as e:
             logger.error(f"[Retriever] ArXiv search/ingestion failed for '{query}': {e}")
 
-        # Step 2: Hybrid search on local vector store
+        # Step 2: Hybrid search on local vector store (with optional metadata filter & reranking)
         try:
-            results = vector_store.hybrid_search(query, top_k=5)
+            results = vector_store.hybrid_search(
+                query,
+                top_k=5,
+                metadata_filter=state.metadata_filter or None,
+                use_reranker=state.use_reranker,
+            )
             for r in results:
                 # Enrich with verified DB metadata
                 pid = r.get("paper_id", "")
                 db_paper = deps.db.get_paper(pid) if pid else None
+                pub_date = (db_paper or {}).get("published_date", "") or ""
+                pub_year = int(pub_date[:4]) if len(pub_date) >= 4 and pub_date[:4].isdigit() else r.get("published_year")
                 chunk = RetrievedChunk(
                     chunk_id=r.get("chunk_id", ""),
                     paper_id=pid,
@@ -271,8 +298,11 @@ def retriever_node(state: ResearchState) -> dict[str, Any]:
                     page_number=r.get("page_number", 0),
                     title=db_paper["title"] if db_paper else r.get("title", ""),
                     authors=db_paper["authors"] if db_paper else r.get("authors", []),
+                    published_year=pub_year,
+                    primary_category=(db_paper or {}).get("primary_category", r.get("primary_category", "")),
                     pdf_url=db_paper["pdf_url"] if db_paper else r.get("pdf_url", ""),
                     score=r.get("rrf_score", r.get("score", 0.0)),
+                    rerank_score=r.get("rerank_score"),
                 )
                 all_chunks.append(chunk)
         except Exception as e:
@@ -301,6 +331,7 @@ def retriever_node(state: ResearchState) -> dict[str, Any]:
     return {
         "retrieved_chunks": unique_chunks,
         "papers_found": all_paper_ids,
+        "executed_queries": executed_this_round,
         "agent_trace": traces,
         "current_step": "extractor",
     }
@@ -387,6 +418,9 @@ def extractor_node(state: ResearchState) -> dict[str, Any]:
     structured_llm = llm.with_structured_output(ScientificExtractionSchema)
     chain = EXTRACTOR_PROMPT | structured_llm
     facts: list[ExtractedFact] = []
+    calls_made = 0
+    tokens_delta = 0
+    cost_delta = 0.0
 
     for paper_id, chunks in paper_chunks.items():
         # Always use verified DB metadata as source of truth
@@ -399,21 +433,29 @@ def extractor_node(state: ResearchState) -> dict[str, Any]:
             title = chunks[0].title if chunks else paper_id
             authors = ", ".join(chunks[0].authors[:3]) if chunks and chunks[0].authors else "Unknown"
 
+        used_chunks = chunks[:6]
         # Concatenate chunk texts (limit to avoid context overflow)
         chunks_text = "\n\n---\n\n".join(
             f"[Section: {c.section}, Page {c.page_number}]\n{c.text}"
-            for c in chunks[:6]  # max 6 chunks per paper to stay within context
+            for c in used_chunks
         )
 
         try:
-            # chain.invoke directly returns a ScientificExtractionSchema instance!
-            data = chain.invoke(
+            res = invoke_with_resilience(
+                chain,
                 {
                     "title": title,
                     "authors": authors,
                     "chunks_text": chunks_text,
-                }
+                },
+                fallback_chain_factory=lambda: EXTRACTOR_PROMPT | get_fallback_llm().with_structured_output(ScientificExtractionSchema),
+                max_attempts=2,
+                timeout_seconds=60.0,
             )
+            data = res.response
+            calls_made += 1
+            tokens_delta += res.total_tokens
+            cost_delta += res.cost_usd
 
             fact = ExtractedFact(
                 paper_id=paper_id,
@@ -425,6 +467,7 @@ def extractor_node(state: ResearchState) -> dict[str, Any]:
                 limitations=data.limitations or [],
                 benchmarks=[b.model_dump() for b in data.benchmarks] if getattr(data, "benchmarks", None) else [],
                 citations=[c.model_dump() for c in data.citations] if getattr(data, "citations", None) else [],
+                evidence_chunk_ids=[c.chunk_id for c in used_chunks if c.chunk_id],
             )
             facts.append(fact)
 
@@ -439,16 +482,30 @@ def extractor_node(state: ResearchState) -> dict[str, Any]:
         except Exception as e:
             logger.error(f"[Extractor] Failed for {paper_id}: {e}")
 
+    # Persist extracted facts to SQLite for session reload & API access
+    if state.session_id and facts:
+        try:
+            _get_deps().db.save_extracted_facts(
+                state.session_id, [f.model_dump() for f in facts]
+            )
+        except Exception as e:
+            logger.warning(f"[Extractor] Could not persist facts: {e}")
+
     traces.append(
         AgentStatus(
             node_name="Extractor",
             status="completed",
             message=f"Extracted facts from {len(facts)} papers",
+            tokens_used=tokens_delta,
+            cost_usd=cost_delta,
         )
     )
 
     return {
         "extracted_facts": facts,
+        "total_tokens_used": state.total_tokens_used + tokens_delta,
+        "total_cost_usd": round(state.total_cost_usd + cost_delta, 6),
+        "model_calls": state.model_calls + calls_made,
         "agent_trace": traces,
         "current_step": "synthesizer",
     }
@@ -477,6 +534,14 @@ CRITICAL RULES — STRICT CITATION INTEGRITY:
 8. Identify gaps, contradictions, and open problems based ONLY on the provided facts.
 9. Use academic writing style.
 10. IMPORTANT: If the user's query specifically asks about a named methodology (e.g. 'CRAG', 'Self-RAG') and NONE of the papers in the CITATION POOL are the original/seminal paper for that methodology, you MUST explicitly state: 'Note: The seminal paper for [methodology name] was not retrieved in this search.' Do NOT falsely attribute the methodology to a tangentially related paper.
+
+STRICT EVIDENCE-GROUNDING RULES:
+11. No invented relationships between papers: Do NOT claim that one paper builds on, extends, adapts, improves, derives from, or is based on another paper unless that exact relationship is explicitly stated in the supplied evidence. Similar objectives, architectures, terminology, or domains do NOT establish lineage — discuss papers independently when the link is undocumented.
+12. No unsupported technical modifiers: Do NOT introduce properties such as "ethical safeguards", "neutrality", "robustness", "interpretability", "privacy preservation", "fairness", "security", or "guarantees hallucination-free" unless explicitly supported by the supplied evidence.
+13. Preserve evidence boundaries: Every factual statement must be traceable to supplied evidence chunks. Do NOT combine facts from different papers into a new causal or architectural relationship. When evidence supports only part of a statement, narrow the statement to the supported portion.
+14. Distinguish documented findings from interpretation: Clearly label reasonable interpretations as interpretations; never present an inference as an experimental result or explicit author claim.
+15. Prefer omission over unsupported specificity: If a detail cannot be established from the supplied evidence, omit it rather than filling the gap with plausible technical language.
+16. Preserve citation scope: Multiple citations in the same sentence do NOT establish a relationship between the cited papers.
 
 OUTPUT FORMAT (Markdown — NO References section):
 ## Literature Review: [Topic]
@@ -715,50 +780,63 @@ def synthesizer_node(state: ResearchState) -> dict[str, Any]:
     llm = get_llm()
     chain = SYNTHESIZER_PROMPT | llm
 
-    try:
-        response = chain.invoke(
-            {
-                "query": state.research_query,
-                "citation_pool": citation_pool_text,
-                "facts_text": facts_text,
-                "source_chunks": source_chunks,
-            }
-        )
-
-        raw_review = response.content.strip()
-        tokens = response.usage_metadata.get("total_tokens", 0) if hasattr(response, "usage_metadata") and response.usage_metadata else 0
-
-        # Post-process: validate citations and generate verified references
-        review = _postprocess_review(raw_review, citation_pool)
-
-        traces.append(
-            AgentStatus(
-                node_name="Synthesizer",
-                status="completed",
-                message=f"Literature review generated ({len(review)} chars, {tokens} tokens)",
-                tokens_used=tokens,
+    with LatencyTracker("Synthesizer") as timer:
+        try:
+            res = invoke_with_resilience(
+                chain,
+                {
+                    "query": state.research_query,
+                    "citation_pool": citation_pool_text,
+                    "facts_text": facts_text,
+                    "source_chunks": source_chunks,
+                },
+                fallback_chain_factory=lambda: SYNTHESIZER_PROMPT | get_fallback_llm(),
+                max_attempts=2,
+                timeout_seconds=90.0,
             )
-        )
 
-        logger.info(f"[Synthesizer] Generated review: {len(review)} chars")
+            response = res.response
+            raw_review = response.content.strip()
+            tokens = res.total_tokens
 
-        return {
-            "literature_review": review,
-            "agent_trace": traces,
-            "current_step": "complete",
-        }
+            # Post-process: validate citations and generate verified references
+            review = _postprocess_review(raw_review, citation_pool)
 
-    except Exception as e:
-        logger.error(f"[Synthesizer] Error: {e}")
-        return {
-            "literature_review": f"Error generating review: {str(e)}",
-            "agent_trace": [
+            traces.append(
                 AgentStatus(
                     node_name="Synthesizer",
-                    status="error",
-                    message=f"Synthesis failed: {str(e)[:200]}",
+                    status="completed",
+                    message=f"Literature review generated ({len(review)} chars, {tokens} tokens)",
+                    tokens_used=tokens,
+                    cost_usd=res.cost_usd,
+                    elapsed_sec=round(timer.elapsed, 3),
                 )
-            ],
-            "errors": [f"Synthesizer error: {str(e)}"],
-            "current_step": "complete",
-        }
+            )
+
+            logger.info(f"[Synthesizer] Generated review: {len(review)} chars")
+
+            return {
+                "literature_review": review,
+                "total_tokens_used": state.total_tokens_used + tokens,
+                "total_cost_usd": round(state.total_cost_usd + res.cost_usd, 6),
+                "model_calls": state.model_calls + 1,
+                "node_timings": {**state.node_timings, "Synthesizer": round(timer.elapsed, 3)},
+                "agent_trace": traces,
+                "current_step": "complete",
+            }
+
+        except Exception as e:
+            logger.error(f"[Synthesizer] Error: {e}")
+            return {
+                "literature_review": f"Error generating review: {str(e)}",
+                "agent_trace": [
+                    AgentStatus(
+                        node_name="Synthesizer",
+                        status="error",
+                        message=f"Synthesis failed: {str(e)[:200]}",
+                    )
+                ],
+                "errors": [f"Synthesizer error: {str(e)}"],
+                "failed_node": "synthesizer",
+                "current_step": "complete",
+            }

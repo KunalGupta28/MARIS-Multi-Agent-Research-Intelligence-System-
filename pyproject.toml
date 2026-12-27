@@ -51,6 +51,14 @@ Repository = "https://github.com/KunalGupta28/MARIS-Multi-Agent-Research-Intelli
 Documentation = "https://github.com/KunalGupta28/MARIS-Multi-Agent-Research-Intelligence-System-#readme"
 
 [project.optional-dependencies]
+api = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+]
+postgres = [
+    "psycopg[binary]>=3.2.0",
+    "sqlalchemy>=2.0.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",

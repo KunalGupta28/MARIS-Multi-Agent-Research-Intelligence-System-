@@ -161,6 +161,6 @@ if __name__ == "__main__":
 
     print(f"\n{'='*50}")
     print(f"Ingestion Results:")
-    for k, v in result.items():
+    for k, v in result.model_dump().items():
         print(f"  {k}: {v}")
     print(f"{'='*50}")

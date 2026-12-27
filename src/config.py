@@ -50,15 +50,27 @@ class Settings(BaseSettings):
 
     # ── Model Configuration ────────────────────────────────────────
     primary_llm_provider: str = Field(default="groq", description="Primary LLM provider ('groq' or 'openai')")
-    primary_llm_model: str = Field(default="llama-3.3-70b-versatile", description="Primary LLM model name")
-    fallback_llm_provider: str = Field(default="groq", description="Fallback LLM provider")
-    fallback_llm_model: str = Field(default="llama-3.1-8b-instant", description="Fallback LLM model name")
+    primary_llm_model: str = Field(default="openai/gpt-oss-120b", description="Primary LLM model name")
+    fallback_llm_provider: str = Field(default="openai", description="Fallback LLM provider")
+    fallback_llm_model: str = Field(default="gpt-5.4-mini", description="Fallback LLM model name")
     embedding_provider: str = Field(default="huggingface", description="Embedding provider ('huggingface' or 'openai')")
     embedding_model: str = Field(default="all-MiniLM-L6-v2", description="Embedding model name")
 
-    # ── Vector Store ───────────────────────────────────────────────
+    # ── Vector Store & Hybrid Retrieval Weights ────────────────────
+    qdrant_url: str = Field(
+        default="",
+        description="Optional Qdrant server URL (e.g. 'http://localhost:6333'). If empty, uses local disk mode.",
+    )
     qdrant_path: str = Field(default="./data/qdrant_db", description="Path to Qdrant local disk storage")
     qdrant_collection_name: str = Field(default="maris_papers", description="Qdrant collection name")
+    bm25_weight: float = Field(default=0.7, ge=0.0, description="Experimental default RRF weight for BM25")
+    vector_weight: float = Field(default=0.3, ge=0.0, description="Experimental default RRF weight for dense vectors")
+    use_reranker: bool = Field(default=False, description="Enable cross-encoder reranking by default (opt-in)")
+    reranker_model: str = Field(
+        default="cross-encoder/ms-marco-MiniLM-L-6-v2",
+        description="Lightweight default cross-encoder model for opt-in reranking",
+    )
+    reranker_candidate_k: int = Field(default=20, ge=5, description="Candidate pool size passed to reranker")
 
     # ── Local Storage ──────────────────────────────────────────────
     sqlite_db_path: str = Field(default="./data/maris.db", description="Path to SQLite database file")
@@ -83,6 +95,10 @@ class Settings(BaseSettings):
                 "Primary provider is 'groq' but GROQ_API_KEY is not set. "
                 "Falling back to OpenAI if available."
             )
+        if self.bm25_weight < 0 or self.vector_weight < 0:
+            raise ValueError("RRF weights must be non-negative.")
+        if (self.bm25_weight + self.vector_weight) <= 0:
+            raise ValueError("Sum of bm25_weight and vector_weight must be greater than zero.")
         return self
 
     def get_qdrant_abs_path(self) -> Path:

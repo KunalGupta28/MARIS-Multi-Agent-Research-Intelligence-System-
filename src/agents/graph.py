@@ -1,29 +1,32 @@
 """
-MARIS Graph — LangGraph StateGraph orchestration.
+MARIS Graph — LangGraph StateGraph orchestration with checkpointing & recovery.
 
-Wires all agent nodes into a directed acyclic graph with conditional routing.
-Supports:
-    - Sequential pipeline: Planner → Retriever → Extractor → Synthesizer
-    - Retry loop: if Retriever finds too few chunks, re-plan with refined queries
-    - Streaming callbacks: emit node status updates for the Streamlit UI
+Pipeline topology:
+    START → planner → retriever → [conditional] → extractor → comparator → synthesizer → verifier → END
+               ↑                      |                                        │
+               └──── retry_gate ──────┘                              [error] ──┴→ error_handler → END
 """
 
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, StateGraph
 
-from src.agents.state import ResearchState
+from src.agents.comparison import comparison_node
 from src.agents.nodes import (
+    extractor_node,
     planner_node,
     retriever_node,
-    extractor_node,
     synthesizer_node,
 )
+from src.agents.state import AgentStatus, ResearchState
+from src.agents.verifier import verifier_node
 from src.storage.database import MARISDatabase
 
 logger = logging.getLogger(__name__)
@@ -31,12 +34,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class GraphConfig:
-    """Configuration parameters for the MARIS research graph.
-
-    Centralizes graph-level parameters that control retry behaviour
-    and routing thresholds, making the graph configurable without
-    modifying the orchestration code.
-    """
+    """Configuration parameters for the MARIS research graph."""
 
     min_chunks_threshold: int = 3
     """Minimum retrieved chunks required before proceeding to extraction."""
@@ -45,21 +43,15 @@ class GraphConfig:
     """Maximum retry iterations before forcing the pipeline to proceed."""
 
 
-# Default graph configuration
 _DEFAULT_CONFIG = GraphConfig()
 
 
 def _should_retry_retrieval(state: ResearchState) -> str:
-    """
-    Conditional edge: decide whether to retry retrieval or proceed.
-
-    Routes back to planner if we found too few chunks (< threshold) and
-    haven't exceeded the max iteration count.
-    """
+    """Conditional edge: retry retrieval if too few chunks and budget remains."""
     config = _DEFAULT_CONFIG
     if (
         len(state.retrieved_chunks) < config.min_chunks_threshold
-        and state.iteration_count < state.max_iterations
+        and state.iteration_count < config.max_iterations
     ):
         logger.info(
             f"[Router] Too few chunks ({len(state.retrieved_chunks)}/{config.min_chunks_threshold}), "
@@ -69,38 +61,50 @@ def _should_retry_retrieval(state: ResearchState) -> str:
     return "proceed"
 
 
+def _after_synthesizer(state: ResearchState) -> str:
+    """Route to error_handler if synthesis failed, otherwise verify claims."""
+    if state.failed_node == "synthesizer":
+        return "error"
+    return "verify"
+
+
 def _increment_iteration(state: ResearchState) -> dict[str, Any]:
     """Increment the iteration counter before retrying."""
     return {"iteration_count": state.iteration_count + 1}
 
 
+def error_handler_node(state: ResearchState) -> dict[str, Any]:
+    """Graceful error recovery node that summarizes failures without crashing."""
+    err_summary = "; ".join(state.errors[-3:]) if state.errors else "Unknown pipeline error"
+    logger.error(f"[ErrorHandler] Triggered from '{state.failed_node}': {err_summary}")
+    return {
+        "agent_trace": [
+            AgentStatus(
+                node_name="ErrorHandler",
+                status="recovered",
+                message=f"Gracefully handled error from {state.failed_node or 'pipeline'}: {err_summary[:180]}",
+            )
+        ],
+        "current_step": "complete",
+    }
+
+
 def build_research_graph() -> StateGraph:
-    """
-    Construct the MARIS research agent graph.
-
-    Graph topology:
-        START → planner → retriever → [conditional] → extractor → synthesizer → END
-                   ↑                      |
-                   └──── retry ───────────┘
-
-    Returns:
-        A compiled LangGraph StateGraph ready for invocation.
-    """
+    """Construct the MARIS multi-agent StateGraph."""
     graph = StateGraph(ResearchState)
 
-    # ── Add nodes ─────────────────────────────────────────────────
     graph.add_node("planner", planner_node)
     graph.add_node("retriever", retriever_node)
     graph.add_node("retry_gate", _increment_iteration)
     graph.add_node("extractor", extractor_node)
+    graph.add_node("comparator", comparison_node)
     graph.add_node("synthesizer", synthesizer_node)
+    graph.add_node("verifier", verifier_node)
+    graph.add_node("error_handler", error_handler_node)
 
-    # ── Define edges ──────────────────────────────────────────────
     graph.set_entry_point("planner")
-
     graph.add_edge("planner", "retriever")
 
-    # Conditional: after retrieval, check if we have enough data
     graph.add_conditional_edges(
         "retriever",
         _should_retry_retrieval,
@@ -111,33 +115,49 @@ def build_research_graph() -> StateGraph:
     )
 
     graph.add_edge("retry_gate", "planner")
-    graph.add_edge("extractor", "synthesizer")
-    graph.add_edge("synthesizer", END)
+    graph.add_edge("extractor", "comparator")
+    graph.add_edge("comparator", "synthesizer")
+
+    graph.add_conditional_edges(
+        "synthesizer",
+        _after_synthesizer,
+        {
+            "verify": "verifier",
+            "error": "error_handler",
+        },
+    )
+
+    graph.add_edge("verifier", END)
+    graph.add_edge("error_handler", END)
 
     return graph
 
 
-def compile_graph():
-    """Build and compile the research graph for execution."""
+def compile_graph(with_checkpointer: bool = False):
+    """Build and compile the research graph (optionally with MemorySaver checkpointer)."""
     graph = build_research_graph()
+    if with_checkpointer:
+        return graph.compile(checkpointer=MemorySaver())
     return graph.compile()
-
-
-# ═══════════════════════════════════════════════════════════════════
-# Runner — High-level API for executing research queries
-# ═══════════════════════════════════════════════════════════════════
 
 
 def merge_state(current_state: dict, update: dict) -> dict:
     """Merge a partial state update into the current state following LangGraph reducer logic."""
+    list_keys = (
+        "sub_queries",
+        "executed_queries",
+        "retrieved_chunks",
+        "papers_found",
+        "extracted_facts",
+        "agent_trace",
+        "errors",
+    )
     for key, value in update.items():
-        if key in ("sub_queries", "retrieved_chunks", "papers_found", "extracted_facts", "agent_trace", "errors"):
-            # Concatenate list fields (operator.add)
+        if key in list_keys:
             if key not in current_state or current_state[key] is None:
                 current_state[key] = []
             merged = current_state[key] + list(value)
 
-            # Deduplicate certain fields to prevent inflation during retry loops
             if key == "retrieved_chunks":
                 seen = set()
                 deduped = []
@@ -156,7 +176,7 @@ def merge_state(current_state: dict, update: dict) -> dict:
                         seen.add(pid)
                         deduped.append(item)
                 merged = deduped
-            elif key == "papers_found":
+            elif key in ("papers_found", "executed_queries"):
                 seen = set()
                 deduped = []
                 for item in merged:
@@ -167,137 +187,137 @@ def merge_state(current_state: dict, update: dict) -> dict:
 
             current_state[key] = merged
         else:
-            # Overwrite other fields
             current_state[key] = value
     return current_state
 
 
 class ResearchRunner:
-    """
-    High-level runner for executing research queries through the agent pipeline.
+    """High-level runner for executing research queries with checkpointing & telemetry."""
 
-    Provides a clean API for the Streamlit UI and CLI to trigger research runs,
-    with support for streaming status updates.
-    """
-
-    def __init__(self):
-        self.graph = compile_graph()
+    def __init__(self, with_checkpointer: bool = True):
+        self.with_checkpointer = with_checkpointer
+        self.graph = compile_graph(with_checkpointer=with_checkpointer)
         self.db = MARISDatabase()
+
+    def _run_config(self, session_id: str) -> dict | None:
+        if self.with_checkpointer:
+            return {"configurable": {"thread_id": session_id}}
+        return None
+
+    def _persist_final(self, session_id: str, final: ResearchState, elapsed: float) -> None:
+        """Persist session output and telemetry cleanly into SQLite."""
+        self.db.update_session(
+            session_id=session_id,
+            literature_review=final.literature_review,
+            paper_ids=final.papers_found,
+            status="failed" if final.failed_node else "completed",
+            total_tokens=final.total_tokens_used,
+            total_cost_usd=final.total_cost_usd,
+            latency_sec=round(elapsed, 3),
+        )
+        if final.extracted_facts:
+            self.db.save_extracted_facts(
+                session_id, [f.model_dump() for f in final.extracted_facts]
+            )
+        if final.verified_claims:
+            self.db.save_claim_verifications(session_id, final.verified_claims)
+        if final.paper_comparisons:
+            self.db.save_paper_comparisons(session_id, final.paper_comparisons)
 
     def run(
         self,
         query: str,
         session_id: Optional[str] = None,
         on_status: Optional[Callable[[str, str], None]] = None,
+        metadata_filter: Optional[dict] = None,
+        use_reranker: bool = False,
+        enable_verification: bool = True,
+        enable_comparison: bool = True,
     ) -> ResearchState:
-        """
-        Execute a full research pipeline for a query.
-
-        Args:
-            query: The research question or topic.
-            session_id: Optional session ID (generated if not provided).
-            on_status: Optional callback(node_name, message) for streaming updates.
-
-        Returns:
-            The final ResearchState with literature review and all metadata.
-        """
+        """Execute a full research pipeline for a query."""
         if session_id is None:
             session_id = str(uuid.uuid4())[:8]
 
-        # Create session in database
         self.db.create_session(session_id=session_id, query=query)
-
         logger.info(f"Starting research run [{session_id}]: '{query}'")
+        t0 = time.perf_counter()
 
-        # Build initial state
         initial_state = ResearchState(
             research_query=query,
             session_id=session_id,
+            metadata_filter=metadata_filter or {},
+            use_reranker=use_reranker,
+            enable_verification=enable_verification,
+            enable_comparison=enable_comparison,
         )
 
-        # Run the graph via streaming and accumulate state
         state_dict = initial_state.model_dump()
-        for step_output in self.graph.stream(state_dict):
-            # step_output is {node_name: state_update}
+        config = self._run_config(session_id)
+        stream_iter = self.graph.stream(state_dict, config=config) if config else self.graph.stream(state_dict)
+
+        for step_output in stream_iter:
             for node_name, state_update in step_output.items():
                 logger.info(f"Completed node: {node_name}")
                 state_dict = merge_state(state_dict, state_update)
 
-                # Stream status updates to UI callback
                 if on_status and "agent_trace" in state_update:
                     for trace in state_update["agent_trace"]:
                         if isinstance(trace, dict):
-                            on_status(
-                                trace.get("node_name", node_name),
-                                trace.get("message", ""),
-                            )
+                            on_status(trace.get("node_name", node_name), trace.get("message", ""))
                         else:
                             on_status(trace.node_name, trace.message)
 
-        # Build final state object directly from accumulated state_dict
+        elapsed = time.perf_counter() - t0
         final = ResearchState(**state_dict)
-
-        # Save results to database
-        self.db.update_session(
-            session_id=session_id,
-            literature_review=final.literature_review,
-            paper_ids=final.papers_found,
-            status="completed",
-        )
+        self._persist_final(session_id, final, elapsed)
 
         logger.info(
-            f"Research run [{session_id}] completed. "
-            f"Papers: {len(final.papers_found)}, "
-            f"Review: {len(final.literature_review)} chars"
+            f"Research run [{session_id}] completed in {elapsed:.2f}s. "
+            f"Papers: {len(final.papers_found)}, Review: {len(final.literature_review)} chars, "
+            f"Tokens: {final.total_tokens_used}, Cost: ${final.total_cost_usd:.4f}"
         )
-
         return final
 
     def run_streaming(
         self,
         query: str,
         session_id: Optional[str] = None,
+        metadata_filter: Optional[dict] = None,
+        use_reranker: bool = False,
+        enable_verification: bool = True,
+        enable_comparison: bool = True,
     ):
-        """
-        Execute research pipeline with streaming output for Streamlit.
-
-        Yields (node_name, status_message) tuples as the graph executes.
-        The final yield is ("__result__", ResearchState).
-        """
+        """Execute research pipeline with streaming output for Streamlit."""
         if session_id is None:
             session_id = str(uuid.uuid4())[:8]
 
         self.db.create_session(session_id=session_id, query=query)
+        t0 = time.perf_counter()
 
         initial_state = ResearchState(
             research_query=query,
             session_id=session_id,
+            metadata_filter=metadata_filter or {},
+            use_reranker=use_reranker,
+            enable_verification=enable_verification,
+            enable_comparison=enable_comparison,
         )
 
         state_dict = initial_state.model_dump()
-        for step_output in self.graph.stream(state_dict):
+        config = self._run_config(session_id)
+        stream_iter = self.graph.stream(state_dict, config=config) if config else self.graph.stream(state_dict)
+
+        for step_output in stream_iter:
             for node_name, state_update in step_output.items():
                 state_dict = merge_state(state_dict, state_update)
-                # Yield status updates
                 if "agent_trace" in state_update:
                     for trace in state_update["agent_trace"]:
                         if isinstance(trace, dict):
-                            yield (
-                                trace.get("node_name", node_name),
-                                trace.get("message", ""),
-                            )
+                            yield (trace.get("node_name", node_name), trace.get("message", ""))
                         else:
                             yield (trace.node_name, trace.message)
 
-        # Build final state object directly from accumulated state_dict
+        elapsed = time.perf_counter() - t0
         final = ResearchState(**state_dict)
-
-        # Persist
-        self.db.update_session(
-            session_id=session_id,
-            literature_review=final.literature_review,
-            paper_ids=final.papers_found,
-            status="completed",
-        )
-
+        self._persist_final(session_id, final, elapsed)
         yield ("__result__", final)

@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import pickle
 import re
+import hashlib
 from pathlib import Path
 from typing import Optional
 
@@ -52,9 +53,13 @@ class VectorStore:
         self.settings = get_settings()
         self.db = db or MARISDatabase()
 
-        # Initialize Qdrant client in local disk mode
-        qdrant_path = str(self.settings.get_qdrant_abs_path())
-        self.client = QdrantClient(path=qdrant_path)
+        # Initialize Qdrant client: server mode when QDRANT_URL is set, else local disk mode
+        if self.settings.qdrant_url:
+            self.client = QdrantClient(url=self.settings.qdrant_url)
+            logger.info(f"Connected to Qdrant server at {self.settings.qdrant_url}")
+        else:
+            qdrant_path = str(self.settings.get_qdrant_abs_path())
+            self.client = QdrantClient(path=qdrant_path)
         self.collection_name = self.settings.qdrant_collection_name
 
         # BM25 index (rebuilt on-demand from stored texts)
@@ -135,6 +140,47 @@ class VectorStore:
 
     # ── Indexing ──────────────────────────────────────────────────
 
+    def _metadata_matches(self, item: dict, metadata_filter: Optional[dict]) -> bool:
+        """Return True if a chunk dict satisfies all requested metadata filters."""
+        if not metadata_filter:
+            return True
+        if metadata_filter.get("section"):
+            if (item.get("section") or "").lower() != str(metadata_filter["section"]).lower():
+                return False
+        if metadata_filter.get("category"):
+            if (item.get("primary_category") or "").lower() != str(metadata_filter["category"]).lower():
+                return False
+        year = item.get("published_year")
+        if year is None and item.get("published_date"):
+            pub = str(item["published_date"])
+            if len(pub) >= 4 and pub[:4].isdigit():
+                year = int(pub[:4])
+        if metadata_filter.get("year_min") is not None:
+            if year is None or year < int(metadata_filter["year_min"]):
+                return False
+        if metadata_filter.get("year_max") is not None:
+            if year is None or year > int(metadata_filter["year_max"]):
+                return False
+        if metadata_filter.get("author"):
+            target = str(metadata_filter["author"]).lower()
+            authors = item.get("authors") or []
+            if not any(target in str(a).lower() for a in authors):
+                return False
+        return True
+
+    def _enrich_with_db_metadata(self, item: dict) -> dict:
+        """Attach published_year and primary_category from SQLite when missing."""
+        pid = item.get("paper_id", "")
+        if pid and (item.get("published_year") is None or not item.get("primary_category")):
+            paper = self.db.get_paper(pid)
+            if paper:
+                pub = paper.get("published_date") or ""
+                if item.get("published_year") is None and len(pub) >= 4 and pub[:4].isdigit():
+                    item["published_year"] = int(pub[:4])
+                if not item.get("primary_category"):
+                    item["primary_category"] = paper.get("primary_category", "")
+        return item
+
     def index_chunks(self, chunks: list[TextChunk], batch_size: int = 50) -> int:
         """
         Embed and index chunks into Qdrant in batches.
@@ -162,9 +208,13 @@ class VectorStore:
 
                 points = []
                 for chunk, vector in zip(batch, vectors):
+                    paper_meta = self.db.get_paper(chunk.paper_id) if chunk.paper_id else None
+                    pub_date = (paper_meta or {}).get("published_date", "") or ""
+                    pub_year = int(pub_date[:4]) if len(pub_date) >= 4 and pub_date[:4].isdigit() else None
+                    primary_cat = (paper_meta or {}).get("primary_category", "") or ""
                     points.append(
                         PointStruct(
-                            id=int(chunk.chunk_id, 16) & 0x7FFFFFFFFFFFFFFF,  # positive int64, stable across restarts
+                            id=int(hashlib.sha256(chunk.chunk_id.encode("utf-8")).hexdigest(), 16) & 0x7FFFFFFFFFFFFFFF,  # positive int64
                             vector=vector,
                             payload={
                                 "chunk_id": chunk.chunk_id,
@@ -176,6 +226,8 @@ class VectorStore:
                                 "title": chunk.title,
                                 "authors": chunk.authors,
                                 "pdf_url": chunk.pdf_url,
+                                "published_year": pub_year,
+                                "primary_category": primary_cat,
                             },
                         )
                     )
@@ -199,8 +251,14 @@ class VectorStore:
                 logger.error(f"Failed to index batch starting at {i}: {e}")
                 continue
 
-        # Invalidate BM25 cache so it rebuilds on next search
+        # Invalidate BM25 cache in memory AND on disk so stale index is never reused
         self._bm25 = None
+        cache_path = Path(self.settings.get_qdrant_abs_path()).parent / "bm25_index.pkl"
+        try:
+            if cache_path.exists():
+                cache_path.unlink()
+        except Exception as e:
+            logger.debug(f"Could not remove stale BM25 cache: {e}")
         return total_indexed
 
     # ── Search ────────────────────────────────────────────────────
@@ -281,18 +339,21 @@ class VectorStore:
         tokenized_query = self._tokenize(query)
         scores = self._bm25.get_scores(tokenized_query)
 
-        # Get top-k indices
-        top_indices = sorted(
-            range(len(scores)), key=lambda i: scores[i], reverse=True
-        )[:top_k]
+        # Get top-k indices and batch-fetch chunk + paper metadata in one SQL query
+        top_indices = [
+            idx
+            for idx in sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
+            if scores[idx] > 0
+        ]
+        top_chunk_ids = [self._bm25_chunk_ids[idx] for idx in top_indices]
+        chunk_map = self.db.get_chunks_batch(top_chunk_ids)
 
         results = []
-        for idx in top_indices:
-            if scores[idx] <= 0:
-                continue
-            chunk_id = self._bm25_chunk_ids[idx]
-            chunk_data = self.db.get_chunk(chunk_id)
+        for idx, chunk_id in zip(top_indices, top_chunk_ids):
+            chunk_data = chunk_map.get(chunk_id)
             if chunk_data:
+                pub = chunk_data.get("published_date") or ""
+                pub_year = int(pub[:4]) if len(pub) >= 4 and pub[:4].isdigit() else None
                 results.append(
                     {
                         "text": chunk_data["text"],
@@ -303,6 +364,8 @@ class VectorStore:
                         "page_number": chunk_data["page_number"],
                         "title": chunk_data.get("title", ""),
                         "authors": chunk_data.get("authors", []),
+                        "published_year": pub_year,
+                        "primary_category": chunk_data.get("primary_category", ""),
                         "pdf_url": chunk_data.get("pdf_url", ""),
                     }
                 )
@@ -313,32 +376,33 @@ class VectorStore:
         self,
         query: str,
         top_k: int = 5,
-        vector_weight: float = 0.6,
-        bm25_weight: float = 0.4,
+        vector_weight: Optional[float] = None,
+        bm25_weight: Optional[float] = None,
         rrf_k: int = 60,
+        metadata_filter: Optional[dict] = None,
+        use_reranker: bool = False,
     ) -> list[dict]:
         """
-        Hybrid search using Reciprocal Rank Fusion (RRF).
-
-        Combines semantic vector search and BM25 keyword search scores
-        using the RRF formula: score = Σ (weight / (k + rank_i))
-
-        Args:
-            query: Search query string.
-            top_k: Number of final results to return.
-            vector_weight: Weight for vector search in RRF.
-            bm25_weight: Weight for BM25 search in RRF.
-            rrf_k: RRF constant (higher = more uniform blending).
-
-        Returns:
-            Ranked list of result dicts.
+        Hybrid search using Reciprocal Rank Fusion (RRF) with optional metadata
+        filtering and second-stage cross-encoder reranking.
         """
-        # Fetch more candidates from each source to improve fusion quality
-        fetch_k = top_k * 3
+        if vector_weight is None:
+            vector_weight = self.settings.vector_weight
+        if bm25_weight is None:
+            bm25_weight = self.settings.bm25_weight
+        total_w = vector_weight + bm25_weight
+        if total_w <= 0:
+            raise ValueError("Sum of vector_weight and bm25_weight must be > 0.")
+        vector_weight = vector_weight / total_w
+        bm25_weight = bm25_weight / total_w
+        # Fetch wider candidate pool when filtering or reranking
+        multiplier = 5 if (metadata_filter or use_reranker) else 3
+        fetch_k = top_k * multiplier
+        section_filter = (metadata_filter or {}).get("section")
 
         vector_results = []
         try:
-            vector_results = self.vector_search(query, top_k=fetch_k)
+            vector_results = self.vector_search(query, top_k=fetch_k, section_filter=section_filter)
         except Exception as e:
             logger.error(f"Vector search failed (falling back to BM25 search only): {e}")
 
@@ -363,16 +427,40 @@ class VectorStore:
             if cid not in result_map:
                 result_map[cid] = result
 
-        # Sort by fused RRF score
+        # Sort by fused RRF score and batch-enrich missing paper metadata in one SQL query
         sorted_ids = sorted(rrf_scores.keys(), key=lambda c: rrf_scores[c], reverse=True)
+        missing_pids = [
+            result_map[cid].get("paper_id", "")
+            for cid in sorted_ids
+            if result_map[cid].get("paper_id")
+            and (result_map[cid].get("published_year") is None or not result_map[cid].get("primary_category"))
+        ]
+        paper_map = self.db.get_papers_batch(missing_pids) if missing_pids else {}
 
-        final_results = []
-        for cid in sorted_ids[:top_k]:
-            result = result_map[cid]
+        candidates = []
+        for cid in sorted_ids:
+            result = dict(result_map[cid])
+            pid = result.get("paper_id", "")
+            if pid and pid in paper_map:
+                paper = paper_map[pid]
+                pub = paper.get("published_date") or ""
+                if result.get("published_year") is None and len(pub) >= 4 and pub[:4].isdigit():
+                    result["published_year"] = int(pub[:4])
+                if not result.get("primary_category"):
+                    result["primary_category"] = paper.get("primary_category", "")
+            if not self._metadata_matches(result, metadata_filter):
+                continue
             result["rrf_score"] = rrf_scores[cid]
-            final_results.append(result)
+            candidates.append(result)
+            if len(candidates) >= (top_k * 3 if use_reranker else top_k):
+                break
 
-        return final_results
+        if use_reranker and candidates:
+            from src.storage.reranker import get_reranker
+
+            candidates = get_reranker().rerank(query, candidates, top_k=top_k)
+
+        return candidates[:top_k]
 
     # ── Internal ──────────────────────────────────────────────────
 
@@ -390,7 +478,7 @@ class VectorStore:
         # Check SQLite chunks collection size first
         db_count = 0
         try:
-            with self.db._get_conn() as conn:
+            with self.db._connect() as conn:
                 db_count = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         except Exception as e:
             logger.error(f"Failed to check SQLite chunks count: {e}")
@@ -417,7 +505,7 @@ class VectorStore:
         logger.info("Building BM25 index from SQLite stored chunks...")
 
         try:
-            with self.db._get_conn() as conn:
+            with self.db._connect() as conn:
                 rows = conn.execute("SELECT chunk_id, text FROM chunks").fetchall()
         except Exception as e:
             logger.error(f"Failed to query chunks from SQLite for BM25: {e}")

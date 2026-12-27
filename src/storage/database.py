@@ -69,9 +69,59 @@ CREATE TABLE IF NOT EXISTS chunks (
 CREATE TABLE IF NOT EXISTS sessions (
     session_id      TEXT PRIMARY KEY,
     query           TEXT NOT NULL,
-    status          TEXT DEFAULT 'active',  -- active | completed | archived
+    status          TEXT DEFAULT 'active',  -- active | completed | failed | archived
     literature_review TEXT,             -- final generated markdown
     paper_ids       TEXT,               -- JSON array of paper IDs used
+    total_tokens    INTEGER DEFAULT 0,
+    total_cost_usd  REAL DEFAULT 0.0,
+    latency_sec     REAL DEFAULT 0.0,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS extracted_facts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      TEXT NOT NULL,
+    paper_id        TEXT NOT NULL,
+    fact_json       TEXT NOT NULL,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(session_id, paper_id)
+);
+
+CREATE TABLE IF NOT EXISTS claim_verifications (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      TEXT NOT NULL,
+    claim_id        TEXT NOT NULL,
+    claim_text      TEXT NOT NULL,
+    verdict         TEXT NOT NULL,      -- supported | partially_supported | contradicted | insufficient_evidence
+    confidence      REAL DEFAULT 0.0,
+    evidence_chunk_ids TEXT,            -- JSON array
+    paper_ids       TEXT,               -- JSON array
+    rationale       TEXT,
+    corrected_claim TEXT,
+    deterministic_checks TEXT,          -- JSON dict
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(session_id, claim_id)
+);
+
+CREATE TABLE IF NOT EXISTS paper_comparisons (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      TEXT NOT NULL,
+    paper_id        TEXT NOT NULL,
+    comparison_json TEXT NOT NULL,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(session_id, paper_id)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id          TEXT PRIMARY KEY,
+    query           TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'queued', -- queued | running | completed | failed
+    current_node    TEXT DEFAULT '',
+    progress        REAL DEFAULT 0.0,
+    message         TEXT DEFAULT '',
+    error           TEXT,
+    options_json    TEXT,
     created_at      TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -80,6 +130,10 @@ CREATE INDEX IF NOT EXISTS idx_chunks_paper ON chunks(paper_id);
 CREATE INDEX IF NOT EXISTS idx_citations_source ON citations(source_paper_id);
 CREATE INDEX IF NOT EXISTS idx_citations_target ON citations(target_paper_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
+CREATE INDEX IF NOT EXISTS idx_facts_session ON extracted_facts(session_id);
+CREATE INDEX IF NOT EXISTS idx_claims_session ON claim_verifications(session_id);
+CREATE INDEX IF NOT EXISTS idx_comparisons_session ON paper_comparisons(session_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 """
 
 
@@ -128,9 +182,21 @@ class MARISDatabase:
         return conn
 
     def _init_db(self) -> None:
-        """Initialize database schema."""
+        """Initialize database schema and run lightweight column migrations."""
         with self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
+            # Backfill new columns on existing sessions table safely
+            existing_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            migrations = [
+                ("total_tokens", "INTEGER DEFAULT 0"),
+                ("total_cost_usd", "REAL DEFAULT 0.0"),
+                ("latency_sec", "REAL DEFAULT 0.0"),
+            ]
+            for col, col_type in migrations:
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} {col_type}")
 
     def close(self) -> None:
         """Explicit cleanup (no-op for per-call connection model, but signals intent)."""
@@ -243,17 +309,27 @@ class MARISDatabase:
 
     def get_chunk(self, chunk_id: str) -> Optional[dict]:
         """Retrieve a chunk by its ID with paper metadata for citation grounding."""
+        rows = self.get_chunks_batch([chunk_id])
+        return rows.get(chunk_id)
+
+    def get_chunks_batch(self, chunk_ids: list[str]) -> dict[str, dict]:
+        """Batch-retrieve chunks joined with paper metadata in a single SQL query."""
+        if not chunk_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(chunk_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT c.*, p.title, p.authors, p.published_date, p.pdf_url
+            rows = conn.execute(
+                f"""
+                SELECT c.*, p.title, p.authors, p.published_date, p.primary_category, p.pdf_url
                 FROM chunks c
                 LEFT JOIN papers p ON c.paper_id = p.arxiv_id
-                WHERE c.chunk_id = ?
+                WHERE c.chunk_id IN ({placeholders})
                 """,
-                (chunk_id,),
-            ).fetchone()
-            if row:
+                unique_ids,
+            ).fetchall()
+            out: dict[str, dict] = {}
+            for row in rows:
                 d = dict(row)
                 if d.get("authors"):
                     try:
@@ -262,8 +338,29 @@ class MARISDatabase:
                         d["authors"] = []
                 else:
                     d["authors"] = []
-                return d
-            return None
+                out[d["chunk_id"]] = d
+            return out
+
+    def get_papers_batch(self, arxiv_ids: list[str]) -> dict[str, dict]:
+        """Batch-retrieve paper metadata in a single SQL query."""
+        if not arxiv_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(arxiv_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM papers WHERE arxiv_id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+            out: dict[str, dict] = {}
+            for row in rows:
+                d = dict(row)
+                try:
+                    d["authors"] = json.loads(d["authors"]) if d.get("authors") else []
+                except (json.JSONDecodeError, TypeError):
+                    d["authors"] = []
+                out[d["arxiv_id"]] = d
+            return out
 
     def get_chunk_count(self) -> int:
         """Return the total number of chunks in the database."""
@@ -332,8 +429,11 @@ class MARISDatabase:
         literature_review: Optional[str] = None,
         paper_ids: Optional[list[str]] = None,
         status: Optional[str] = None,
+        total_tokens: Optional[int] = None,
+        total_cost_usd: Optional[float] = None,
+        latency_sec: Optional[float] = None,
     ) -> None:
-        """Update a research session with results."""
+        """Update a research session with results and telemetry."""
         updates = []
         params = []
         if literature_review is not None:
@@ -345,6 +445,15 @@ class MARISDatabase:
         if status is not None:
             updates.append("status = ?")
             params.append(status)
+        if total_tokens is not None:
+            updates.append("total_tokens = ?")
+            params.append(total_tokens)
+        if total_cost_usd is not None:
+            updates.append("total_cost_usd = ?")
+            params.append(total_cost_usd)
+        if latency_sec is not None:
+            updates.append("latency_sec = ?")
+            params.append(latency_sec)
         updates.append("updated_at = datetime('now')")
         params.append(session_id)
 
@@ -380,6 +489,183 @@ class MARISDatabase:
                 results.append(d)
             return results
 
+    # ── Extracted Facts, Claims & Comparisons ────────────────────
+
+    def save_extracted_facts(self, session_id: str, facts: list[dict]) -> None:
+        """Persist extracted facts for a research session."""
+        with self._connect() as conn:
+            for fact in facts:
+                pid = fact.get("paper_id", "")
+                if not pid:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO extracted_facts (session_id, paper_id, fact_json)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(session_id, paper_id) DO UPDATE SET
+                        fact_json = excluded.fact_json
+                    """,
+                    (session_id, pid, json.dumps(fact)),
+                )
+
+    def get_extracted_facts(self, session_id: str) -> list[dict]:
+        """Load persisted extracted facts for a session."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT fact_json FROM extracted_facts WHERE session_id = ? ORDER BY id",
+                (session_id,),
+            ).fetchall()
+            return [json.loads(r["fact_json"]) for r in rows]
+
+    def save_claim_verifications(self, session_id: str, claims: list[dict]) -> None:
+        """Persist claim-level evidence verification records."""
+        with self._connect() as conn:
+            for c in claims:
+                conn.execute(
+                    """
+                    INSERT INTO claim_verifications (
+                        session_id, claim_id, claim_text, verdict, confidence,
+                        evidence_chunk_ids, paper_ids, rationale, corrected_claim,
+                        deterministic_checks
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id, claim_id) DO UPDATE SET
+                        claim_text = excluded.claim_text,
+                        verdict = excluded.verdict,
+                        confidence = excluded.confidence,
+                        evidence_chunk_ids = excluded.evidence_chunk_ids,
+                        paper_ids = excluded.paper_ids,
+                        rationale = excluded.rationale,
+                        corrected_claim = excluded.corrected_claim,
+                        deterministic_checks = excluded.deterministic_checks
+                    """,
+                    (
+                        session_id,
+                        c.get("claim_id", ""),
+                        c.get("claim_text", ""),
+                        c.get("verdict", "insufficient_evidence"),
+                        float(c.get("confidence", 0.0)),
+                        json.dumps(c.get("evidence_chunk_ids", [])),
+                        json.dumps(c.get("paper_ids", [])),
+                        c.get("rationale", ""),
+                        c.get("corrected_claim", ""),
+                        json.dumps(c.get("deterministic_checks", {})),
+                    ),
+                )
+
+    def get_claim_verifications(self, session_id: str) -> list[dict]:
+        """Load claim-level verification records for a session."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM claim_verifications WHERE session_id = ? ORDER BY id",
+                (session_id,),
+            ).fetchall()
+            results = []
+            for r in rows:
+                d = dict(r)
+                d["evidence_chunk_ids"] = json.loads(d["evidence_chunk_ids"] or "[]")
+                d["paper_ids"] = json.loads(d["paper_ids"] or "[]")
+                d["deterministic_checks"] = json.loads(d["deterministic_checks"] or "{}")
+                results.append(d)
+            return results
+
+    def save_paper_comparisons(self, session_id: str, comparisons: list[dict]) -> None:
+        """Persist structured paper comparison rows."""
+        with self._connect() as conn:
+            for comp in comparisons:
+                pid = comp.get("paper_id", "")
+                if not pid:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO paper_comparisons (session_id, paper_id, comparison_json)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(session_id, paper_id) DO UPDATE SET
+                        comparison_json = excluded.comparison_json
+                    """,
+                    (session_id, pid, json.dumps(comp)),
+                )
+
+    def get_paper_comparisons(self, session_id: str) -> list[dict]:
+        """Load structured paper comparisons for a session."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT comparison_json FROM paper_comparisons WHERE session_id = ? ORDER BY id",
+                (session_id,),
+            ).fetchall()
+            return [json.loads(r["comparison_json"]) for r in rows]
+
+    # ── Background Jobs (FastAPI) ────────────────────────────────
+
+    def create_job(self, job_id: str, query: str, options: Optional[dict] = None) -> None:
+        """Create a new background research job."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO jobs (job_id, query, status, options_json)
+                VALUES (?, ?, 'queued', ?)
+                """,
+                (job_id, query, json.dumps(options or {})),
+            )
+
+    def update_job(
+        self,
+        job_id: str,
+        status: Optional[str] = None,
+        current_node: Optional[str] = None,
+        progress: Optional[float] = None,
+        message: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        """Update job state for polling API clients."""
+        updates = []
+        params = []
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if current_node is not None:
+            updates.append("current_node = ?")
+            params.append(current_node)
+        if progress is not None:
+            updates.append("progress = ?")
+            params.append(float(progress))
+        if message is not None:
+            updates.append("message = ?")
+            params.append(message)
+        if error is not None:
+            updates.append("error = ?")
+            params.append(error)
+        updates.append("updated_at = datetime('now')")
+        params.append(job_id)
+
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE jobs SET {', '.join(updates)} WHERE job_id = ?",
+                params,
+            )
+
+    def get_job(self, job_id: str) -> Optional[dict]:
+        """Fetch a single job by ID."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row:
+                d = dict(row)
+                d["options"] = json.loads(d["options_json"]) if d.get("options_json") else {}
+                return d
+            return None
+
+    def list_jobs(self, limit: int = 20) -> list[dict]:
+        """List recent background jobs."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            results = []
+            for r in rows:
+                d = dict(r)
+                d["options"] = json.loads(d["options_json"]) if d.get("options_json") else {}
+                results.append(d)
+            return results
+
     # ── Stats ─────────────────────────────────────────────────────
 
     def get_stats(self) -> dict:
@@ -389,9 +675,15 @@ class MARISDatabase:
             chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
             citations = conn.execute("SELECT COUNT(*) FROM citations").fetchone()[0]
             sessions = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+            claims = conn.execute("SELECT COUNT(*) FROM claim_verifications").fetchone()[0]
+            supported = conn.execute(
+                "SELECT COUNT(*) FROM claim_verifications WHERE verdict = 'supported'"
+            ).fetchone()[0]
             return {
                 "papers": papers,
                 "chunks": chunks,
                 "citations": citations,
                 "sessions": sessions,
+                "claims_verified": claims,
+                "claims_supported": supported,
             }

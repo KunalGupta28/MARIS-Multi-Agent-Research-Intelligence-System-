@@ -8,17 +8,14 @@ for validation and serialization.
 
 from __future__ import annotations
 
-from typing import Annotated, Optional
-from pydantic import BaseModel, ConfigDict, Field
 import operator
+from typing import Annotated, Any
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class RetrievedChunk(BaseModel):
-    """A single retrieved text chunk with source grounding metadata.
-
-    Each chunk carries full provenance so that every generated sentence
-    can be traced back to its exact origin in the source paper.
-    """
+    """A single retrieved text chunk with source grounding metadata."""
 
     model_config = ConfigDict(frozen=False)
 
@@ -29,16 +26,15 @@ class RetrievedChunk(BaseModel):
     page_number: int = Field(default=0, description="1-indexed page number in the source PDF")
     title: str = Field(default="", description="Title of the source paper")
     authors: list[str] = Field(default_factory=list, description="List of author names")
+    published_year: int | None = Field(default=None, description="4-digit publication year")
+    primary_category: str = Field(default="", description="Primary arXiv category (e.g., 'cs.CL')")
     pdf_url: str = Field(default="", description="URL to the PDF on arXiv")
-    score: float = Field(default=0.0, description="Retrieval score (vector, BM25, or RRF fused)")
+    score: float = Field(default=0.0, description="Retrieval score (vector, BM25, RRF fused, or reranked)")
+    rerank_score: float | None = Field(default=None, description="Cross-encoder reranker score if enabled")
 
 
 class ExtractedFact(BaseModel):
-    """A structured fact extracted from a paper via schema-guided LLM extraction.
-
-    Contains the core scientific elements needed for literature review synthesis:
-    problem, methods, datasets, results, limitations, and citation metadata.
-    """
+    """A structured fact extracted from a paper via schema-guided LLM extraction."""
 
     model_config = ConfigDict(frozen=False)
 
@@ -51,43 +47,48 @@ class ExtractedFact(BaseModel):
     limitations: list[str] = Field(default_factory=list, description="Acknowledged limitations or constraints")
     benchmarks: list[dict] = Field(default_factory=list, description="Granular benchmark metrics (dataset, metric, value)")
     citations: list[dict] = Field(default_factory=list, description="Key references cited by this paper")
-
+    evidence_chunk_ids: list[str] = Field(default_factory=list, description="Chunk IDs supporting extracted facts")
 
 
 class AgentStatus(BaseModel):
-    """Status update from an agent node (for streaming to UI).
-
-    Emitted at the start and end of each node's execution to provide
-    real-time visibility into the multi-agent pipeline progress.
-    """
+    """Status update from an agent node (for streaming to UI / API)."""
 
     model_config = ConfigDict(frozen=False)
 
-    node_name: str = Field(default="", description="Name of the agent node (e.g., 'Planner', 'Retriever')")
-    status: str = Field(default="", description="Execution status: 'started' | 'completed' | 'error'")
+    node_name: str = Field(default="", description="Name of the agent node")
+    status: str = Field(default="", description="Execution status: 'started' | 'completed' | 'error' | 'recovered'")
     message: str = Field(default="", description="Human-readable status message for UI display")
     tokens_used: int = Field(default=0, description="Token count consumed by this node's LLM call")
+    cost_usd: float = Field(default=0.0, description="Estimated USD cost of this node's LLM call")
+    elapsed_sec: float = Field(default=0.0, description="Wall-clock latency in seconds")
 
 
 class ResearchState(BaseModel):
     """
     The global state object that flows through the LangGraph pipeline.
 
-    Each agent node reads from and writes to this state. LangGraph handles
-    state persistence and checkpointing automatically. List fields use
-    ``operator.add`` as the reducer so that partial updates from each node
-    are concatenated rather than overwritten.
+    List fields with ``operator.add`` concatenate partial updates across nodes.
     """
 
     model_config = ConfigDict(frozen=False)
 
-    # ── Input ─────────────────────────────────────────────────────
+    # ── Input & Run Options ───────────────────────────────────────
     research_query: str = Field(default="", description="The user's original research question")
     session_id: str = Field(default="", description="Unique session identifier for provenance tracking")
+    metadata_filter: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Optional retrieval filters: year_min, year_max, authors, category, section",
+    )
+    use_reranker: bool = Field(default=False, description="Enable cross-encoder reranking when available")
+    enable_verification: bool = Field(default=True, description="Enable claim-level evidence verification")
+    enable_comparison: bool = Field(default=True, description="Enable structured cross-paper comparison")
 
     # ── Planner Output ────────────────────────────────────────────
     sub_queries: Annotated[list[str], operator.add] = Field(
         default_factory=list, description="Decomposed sub-queries generated by the Planner"
+    )
+    executed_queries: Annotated[list[str], operator.add] = Field(
+        default_factory=list, description="Sub-queries already executed by the Retriever (avoids retry duplicates)"
     )
     research_plan: str = Field(default="", description="Human-readable research plan summary")
 
@@ -104,19 +105,39 @@ class ResearchState(BaseModel):
         default_factory=list, description="Structured facts extracted from retrieved chunks"
     )
 
+    # ── Comparison Engine Output ──────────────────────────────────
+    paper_comparisons: list[dict[str, Any]] = Field(
+        default_factory=list, description="Structured PaperComparison objects for cross-paper analysis"
+    )
+    comparison_markdown: str = Field(default="", description="Generated timeline, table, and gap analysis")
+
     # ── Synthesizer Output ────────────────────────────────────────
     literature_review: str = Field(default="", description="Final generated literature review in Markdown")
 
-    # ── Observability ─────────────────────────────────────────────
+    # ── Claim-Level Evidence Verification Output ──────────────────
+    verified_claims: list[dict[str, Any]] = Field(
+        default_factory=list, description="Verified ClaimVerification records linked to chunk IDs"
+    )
+    verification_summary: dict[str, Any] = Field(
+        default_factory=dict, description="Aggregate support/contradiction/insufficient metrics"
+    )
+
+    # ── Observability & Budgets ───────────────────────────────────
     agent_trace: Annotated[list[AgentStatus], operator.add] = Field(
         default_factory=list, description="Ordered list of agent status updates for UI streaming"
     )
     total_tokens_used: int = Field(default=0, description="Cumulative token count across all LLM calls")
+    total_cost_usd: float = Field(default=0.0, description="Cumulative estimated USD cost")
+    token_budget: int = Field(default=100_000, description="Soft token budget per research run")
+    cost_budget_usd: float = Field(default=1.0, description="Soft USD cost budget per research run")
+    model_calls: int = Field(default=0, description="Total LLM calls made during this run")
+    node_timings: dict[str, float] = Field(default_factory=dict, description="Cumulative seconds spent per node")
     errors: Annotated[list[str], operator.add] = Field(
         default_factory=list, description="Error messages collected during pipeline execution"
     )
 
-    # ── Control Flow ──────────────────────────────────────────────
+    # ── Control Flow & Error Recovery ─────────────────────────────
     current_step: str = Field(default="planner", description="Current pipeline stage name")
+    failed_node: str = Field(default="", description="Node name that triggered error_handler, if any")
     iteration_count: int = Field(default=0, description="Number of retry iterations completed")
     max_iterations: int = Field(default=3, description="Maximum retry iterations before forcing proceed")

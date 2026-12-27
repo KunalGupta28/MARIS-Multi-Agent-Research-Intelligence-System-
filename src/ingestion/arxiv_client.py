@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -102,8 +103,8 @@ class ArxivClient:
         for result in client.results(search):
             # Extract a clean arXiv ID (e.g., "2301.12345")
             raw_id = result.entry_id.split("/abs/")[-1]
-            # Remove version suffix if present
-            arxiv_id = raw_id.split("v")[0] if "v" in raw_id else raw_id
+            # Remove trailing version suffix safely (e.g. '2312.00752v2' -> '2312.00752')
+            arxiv_id = re.sub(r"v\d+$", "", raw_id)
 
             paper = ArxivPaper(
                 arxiv_id=arxiv_id,

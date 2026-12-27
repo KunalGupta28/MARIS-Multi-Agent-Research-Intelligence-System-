@@ -319,11 +319,12 @@ def render_sidebar():
         st.markdown("### ⚙️ System Info")
         st.markdown(
             """
-        - **LLM:** Groq (Llama 3.3 70B)
-        - **Embeddings:** OpenAI `text-embedding-3-small`
-        - **Vector DB:** Qdrant (Local Disk)
-        - **Storage:** SQLite
-        - **Observability:** LangSmith
+        - **LLM:** Groq / OpenAI (failover + circuit breaker)
+        - **Embeddings:** Local HuggingFace `all-MiniLM-L6-v2`
+        - **Retrieval:** Hybrid RRF (Qdrant + BM25) + Optional Reranker
+        - **Verification:** Claim-level Evidence Verifier
+        - **Storage:** SQLite (WAL) / FastAPI-ready
+        - **Observability:** LangSmith + Cost/Token Budgets
         """
         )
 
@@ -422,6 +423,12 @@ def main():
                     "extracted_facts": [
                         f.model_dump() for f in final_result.extracted_facts
                     ],
+                    "verified_claims": final_result.verified_claims,
+                    "verification_summary": final_result.verification_summary,
+                    "paper_comparisons": final_result.paper_comparisons,
+                    "comparison_markdown": final_result.comparison_markdown,
+                    "total_tokens_used": final_result.total_tokens_used,
+                    "total_cost_usd": final_result.total_cost_usd,
                     "query": query,
                     "session_id": session_id,
                 }
@@ -505,6 +512,38 @@ def main():
                     "vector store has no indexed chunks. Try running the search "
                     "again — the system will now auto-ingest papers on each search."
                 )
+
+        # ── Claim-Level Verification Panel ────────────────────
+        v_claims = result.get("verified_claims", [])
+        v_summary = result.get("verification_summary", {})
+        if v_claims:
+            st.markdown("---")
+            st.markdown("#### 🛡️ Claim-Level Evidence Verification")
+            mc1, mc2, mc3, mc4 = st.columns(4)
+            mc1.metric("Claims Checked", v_summary.get("total_claims", len(v_claims)))
+            mc2.metric("Support Rate", f"{v_summary.get('claim_support_rate', 0.0):.0%}")
+            mc3.metric("Contradicted", v_summary.get("contradicted", 0))
+            mc4.metric("Invalid Cite Rate", f"{v_summary.get('invalid_citation_rate', 0.0):.0%}")
+
+            for c in v_claims:
+                verdict = c.get("verdict", "insufficient_evidence")
+                badge = {
+                    "supported": "✅",
+                    "partially_supported": "⚠️",
+                    "contradicted": "❌",
+                    "insufficient_evidence": "❓",
+                }.get(verdict, "•")
+                with st.expander(f"{badge} [{verdict.upper()}] {c.get('claim_text', '')[:90]}..."):
+                    st.markdown(f"**Claim:** {c.get('claim_text', '')}")
+                    st.markdown(f"**Confidence:** `{c.get('confidence', 0.0):.2f}` | **Evidence Chunks:** `{', '.join(c.get('evidence_chunk_ids', []))}`")
+                    st.markdown(f"**Rationale:** {c.get('rationale', '')}")
+                    if c.get("corrected_claim"):
+                        st.info(f"**Suggested hedged rewrite:** {c['corrected_claim']}")
+
+        # ── Research Comparison Matrix ────────────────────────
+        if result.get("comparison_markdown"):
+            st.markdown("---")
+            st.markdown(result["comparison_markdown"])
 
         # ── Citation Network ──────────────────────────────────
         if result.get("papers_found"):
@@ -724,7 +763,7 @@ function de(ev,d){if(!ev.active)sim.alphaTarget(0);d.fx=null;d.fy=null}
             html = _TPL.replace("__NODES__", _json.dumps(d3_nodes)).replace(
                 "__LINKS__", _json.dumps(d3_links)
             )
-            st.iframe(html, height=420)
+            st.components.v1.html(html, height=420)
         else:
             st.info(
                 "No citation network data yet. "
